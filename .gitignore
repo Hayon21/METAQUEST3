@@ -1,0 +1,19 @@
+# 本机依赖和第三方工具
+venv/
+.venv/
+runtime/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.claude/
+.codex/
+.env*
+# 本机设备数据与临时调试脚本
+screenshots/
+*.log
+*.csv
+*.mp4
+*.apk
+*.obb
+questpanel/_tmp_test_boot.py
+*.bundle

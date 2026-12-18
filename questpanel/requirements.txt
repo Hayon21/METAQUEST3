@@ -1,0 +1,5 @@
+# QuestPanel 运行依赖
+# 使用 Python 3.14 (本机 3.14.8)
+# 安装: pip install -r requirements.txt --trusted-host mirrors.aliyun.com
+
+PySide6-Essentials>=6.12.0

@@ -1,0 +1,31 @@
+/* 深色工作台，薄荷绿标记选中与主要操作 */
+QWidget { color:#e6edf7; font: 13px "Microsoft YaHei UI"; selection-background-color:#235d62; }
+QMainWindow, QDialog, QMenu, QToolTip, QScrollArea, QStackedWidget, QWidget#base { background:#0b1120; }
+QFrame#rail, QWidget#top {background:#101b2c; border:0;}
+QLabel#brand {color:#39dfbc; font-size:22px; font-weight:700;}
+QLabel#muted {color:#95acc6; font-size:12px;}
+QLabel#headline {font-size:23px; font-weight:700;}
+QListWidget#nav {border:none; background:transparent; outline:none; font-size:14px;}
+QListWidget#nav::item {padding:12px 8px; margin:3px 0; border-radius:8px; color:#acbfd9;}
+QListWidget#nav::item:hover {background:#1a2b41;}
+QListWidget#nav::item:selected {color:#50efcf; background:#15393f; font-weight:600;}
+QGroupBox {background:#131f32; border:1px solid #24364e; border-radius:10px; margin-top:12px; padding:14px 6px 6px;}
+QGroupBox::title {subcontrol-origin:margin; left:13px; padding:0 5px; color:#8ae2d3;}
+QPushButton, QToolButton {background:#20334d; border:1px solid #324964; padding:6px 10px; border-radius:7px;}
+QPushButton:hover, QToolButton:hover {background:#284764; border-color:#4c928f;}
+QPushButton:pressed {background:#174447;}
+QPushButton#primary {background:#39dfbc; color:#092129; font-weight:700; border:none; padding:9px 16px;}
+QPushButton#primary:hover {background:#73f2d9;}
+QPushButton:disabled, QPushButton#primary:disabled {color:#8293a9;background:#192437; border-color:#24364e;}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QAbstractItemView, QTextEdit, QPlainTextEdit {
+ background:#101b2c; alternate-background-color:#152238; border:1px solid #293c57; border-radius:6px; padding:4px; gridline-color:#283b52;}
+QLineEdit:focus, QComboBox:focus {border-color:#39dfbc;}
+QHeaderView::section, QTableCornerButton::section, QTabBar::tab {background:#1b2b42; padding:7px 10px; border:0; color:#adc2db;}
+QTabBar::tab:selected {color:#39dfbc; border-bottom:2px solid #39dfbc;}
+QTabWidget::pane, QScrollArea {border:0;}
+QProgressBar {background:#23334b; border:none; border-radius:4px; text-align:center;}
+QProgressBar::chunk {background:#248e87; border-radius:4px;}
+QScrollBar:vertical {width:10px; background:#101a29;}
+QScrollBar::handle:vertical {background:#344a66; border-radius:5px; min-height:30px;}
+QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
+QMenu::item:selected {background:#235d62;}
