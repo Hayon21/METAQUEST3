@@ -37,6 +37,57 @@ class PanelCard(QFrame):
         self.body.addWidget(self.caption)
 
 
+class Sparkline(QWidget):
+    """最近 30 个样本的相对变化，空值处断开。"""
+    def __init__(self, color):
+        super().__init__()
+        self.vals = []
+        self.color = color
+        self.setFixedHeight(19)
+        self.setToolTip("最近 30 次采样 · 纵轴根据数据调整")
+
+    def paintEvent(self, event):
+        from PySide6.QtGui import QPainter, QColor, QPen
+        values = [v for v in self.vals if v is not None]
+        if not values:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(self.color), 1.6))
+        low, high = min(values), max(values)
+        previous = None
+        for idx, val in enumerate(self.vals):
+            if val is None:
+                previous = None
+                continue
+            x = int(idx * (self.width() - 2) / max(1, len(self.vals) - 1))
+            y = 9 if high == low else 16 - round((val - low) * 13 / (high - low))
+            if previous:
+                painter.drawLine(*previous, x, y)
+            previous = (x, y)
+        painter.end()
+
+
+class HeadsetIcon(QWidget):
+    """绘制简化的头显轮廓和三个前置传感器开孔。"""
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(78, 40)
+
+    def paintEvent(self, event):
+        from PySide6.QtGui import QPainter, QColor, QPen
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#39dfbc"), 2))
+        painter.setBrush(QColor("#173645"))
+        painter.drawRoundedRect(2, 9, 73, 20, 5, 5)
+        painter.drawRoundedRect(8, 3, 61, 33, 13, 13)
+        painter.setBrush(QColor("#0b1120"))
+        for x in (20, 36, 52):
+            painter.drawRoundedRect(x, 11, 5, 17, 2, 2)
+        painter.end()
+
+
 class MetricCard(PanelCard):
     """同尺寸重点指标卡。空读数不显示虚假的零值。"""
 
@@ -51,6 +102,8 @@ class MetricCard(PanelCard):
         self.bar.setFixedHeight(5)
         self.bar.setRange(0, 100)
         self.body.addWidget(self.value)
+        self.trend = Sparkline(accent)
+        self.body.addWidget(self.trend)
         self.body.addWidget(self.bar)
         self.body.addWidget(self.detail)
         self.update_metric(None, "", "")
@@ -58,6 +111,8 @@ class MetricCard(PanelCard):
     def update_metric(self, ratio, value, detail, warning=False):
         """不同颜色分别标识指标类别，高负载时统一显示琥珀色。"""
         color = "#ffc16b" if warning else self.accent
+        self.trend.vals = (self.trend.vals + [ratio])[-30:]
+        self.trend.update()
         self.value.setStyleSheet(f"font-size: 26px; font-weight: 600; color: {color};")
         self.bar.setStyleSheet(
             "QProgressBar { background: #273a51; border: none; border-radius: 2px; }"
@@ -93,7 +148,8 @@ class DashboardView(QWidget):
         layout.setSpacing(16)
         header = QHBoxLayout()
         title = QLabel("设备概览")
-        title.setStyleSheet("font-size: 23px; font-weight: 600; color: #e6edf7;")
+        header.addWidget(HeadsetIcon())
+        title.setStyleSheet("font-size: 23px; font-weight: 600;")
         header.addWidget(title)
         header.addStretch()
         self.conn_label = QLabel("正在读取头显数据…")
@@ -150,6 +206,7 @@ class DashboardView(QWidget):
         # 快捷按钮只导航或打开文件选择器，不会自动执行安装。
         actions = PanelCard("快捷操作")
         row = QHBoxLayout()
+        self.action_row = row
         for key, text in [("install", "安装 APK"), ("mirror", "投屏预览"), ("apps", "文件管理"),
                           ("render", "画质预设"), ("network", "无线连接")]:
             button = QPushButton(text)
@@ -199,6 +256,9 @@ class DashboardView(QWidget):
             "每 5 秒自动刷新。温度为传感器参考值，每帧预算按刷新率计算。"
             if result.timestamp else "请连接头显，在头显内允许 USB 调试。使用无线连接时，请先在网络页面配对。")
         self._on_hardware(result)
+        if result.storage_total:
+            self.hint.setText(f"存储分布　已用 {result.storage_total_gb - result.storage_free_gb:.1f} GiB"
+                              f"　可用 {result.storage_free_gb:.1f} GiB　·　指标趋势显示最近 30 次采样")
 
     def _on_hardware(self, snap: HardwareSnapshot) -> None:
         """分别处理缺失字段，避免把读数缺失误报为零或设备未连接。"""

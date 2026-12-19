@@ -19,6 +19,10 @@ import glob
 import io
 import os
 import re
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+from services.package_bundle import prepare_bundle, check_cancel, validate_package
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -66,13 +70,18 @@ class AppService:
 
     def list_apps(self, include_system: bool = True) -> List[AppInfo]:
         """列出已安装应用。system=true 时包含系统应用。"""
-        cmd = "pm list packages"
+        cmd = "pm list packages --show-versioncode"
         if not include_system:
             cmd += " -3"  # 仅第三方
         try:
             out = self.adb.shell(cmd, timeout=20)
+            system = set(self.adb.shell("pm list packages -s", timeout=20).splitlines()) if include_system else set()
         except AdbError:
-            return []
+            try:
+                out = self.adb.shell("pm list packages" + ("" if include_system else " -3"))
+                system = set()
+            except AdbError:
+                return []
         apps: List[AppInfo] = []
         for line in out.splitlines():
             line = line.strip()
@@ -86,9 +95,80 @@ class AppService:
                      or pkg.startswith("android") or pkg.startswith("com.system")
             # 填充中文用途描述（内置字典，未命中按前缀归类）
             desc = describe_app(pkg)
-            apps.append(AppInfo(package=pkg, is_system=is_sys, description=desc))
+            code = re.search(r"versionCode:(\d+)", line)
+            apps.append(AppInfo(package=pkg, is_system=("package:" + pkg in system) if system else is_sys,
+                                description=desc, version=code.group(1) if code else ""))
         apps.sort(key=lambda a: a.package)
         return apps
+
+    def apk_paths(self, package):
+        """获取 base 和所有 split 路径。"""
+        out = self.adb.shell(f"pm path {validate_package(package)}")
+        paths = [s[8:] for s in out.splitlines() if s.startswith("package:/") and s.endswith(".apk")]
+        if not paths:
+            raise ValueError("无法获取安装包路径")
+        return paths
+
+    def package_detail(self, package):
+        """按需查询选中包的版本和 APK 占用，私有数据不计入。"""
+        paths = self.apk_paths(package)
+        sizes = self.adb.shell("stat -c %s " + " ".join(self.adb._quote_shell(p) for p in paths))
+        total = sum(int(s) for s in sizes.splitlines())
+        return f"{package}  ·  版本 {self.get_app_version(package) or '未知'}  ·  APK {total / 2**20:.1f} MiB"
+
+    def backup_apks(self, package, folder, cancelled, include_files=False):
+        """完整拉取 base 和 split 后再提交新目录，不覆盖旧备份。"""
+        paths = self.apk_paths(package)
+        target = Path(folder) / f"{package}-{uuid4().hex[:8]}"
+        with TemporaryDirectory(dir=folder) as tmp:
+            stage = Path(tmp) / "apks"
+            stage.mkdir()
+            for index, remote in enumerate(paths):
+                check_cancel(cancelled)
+                local = stage / ("base.apk" if not index else f"split-{index}.apk")
+                if not self.adb.run(["pull", remote, str(local)], timeout=3600).ok or not local.is_file():
+                    raise ValueError("备份失败，请检查空间和设备权限")
+            # 用户明确要求时只复制该应用的共享目录，不访问系统私有数据。
+            if include_files:
+                for kind in ("obb", "data"):
+                    check_cancel(cancelled)
+                    source = f"/sdcard/Android/{kind}/{package}"
+                    status = self.adb.shell(f"if [ -d {source} ]; then echo found; fi").strip()
+                    if status != "found":
+                        continue
+                    directory = stage / "Android" / kind
+                    directory.mkdir(parents=True, exist_ok=True)
+                    if not self.adb.run(["pull", source, str(directory)], timeout=3600).ok:
+                        raise ValueError(f"无法完整读取 {kind}，请检查权限，或仅备份 APK")
+            check_cancel(cancelled)
+            stage.rename(target)
+        return str(target)
+
+    def install_bundle(self, source, confirm, cancelled):
+        """核对冲突，OBB 先写临时文件再改名。"""
+        with prepare_bundle(source, cancelled) as (package, apk, obbs):
+            directory = f"/sdcard/Android/obb/{package}"
+            installed = "package:" + package in self.adb.shell(f"pm list packages {package}").splitlines()
+            conflict = [package] if installed else []
+            for obb in obbs:
+                if self.adb.shell(f"if [ -e {directory}/{obb.name} ]; then echo yes; fi").strip():
+                    conflict.append(obb.name)
+            if conflict and not confirm("\n".join(conflict)):
+                raise ValueError("已跳过，未确认覆盖")
+            check_cancel(cancelled)
+            result = self.adb.run(["install"] + (["-r"] if installed else []) + [str(apk)], timeout=600)
+            if not result.ok or "Success" not in result.stdout.splitlines():
+                raise ValueError((result.stderr or result.stdout or "安装失败")[-300:])
+            for obb in obbs:
+                check_cancel(cancelled)
+                temp = f"{directory}/.quest-{uuid4().hex}.tmp"
+                dest = f"{directory}/{obb.name}"
+                self.adb.shell(f"mkdir -p {directory} && [ ! -L {directory} ]")
+                if not self.adb.run(["push", str(obb), temp], timeout=3600).ok:
+                    raise ValueError(f"APK 已安装，OBB 传输中断，临时文件 {temp}")
+                flag = "-f" if obb.name in conflict else "-n"
+                self.adb.shell(f"[ ! -d {dest} ] && mv {flag} {temp} {dest} && [ ! -e {temp} ]")
+            return package
 
     def get_app_version(self, package: str) -> str:
         """查询应用版本号。"""

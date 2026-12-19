@@ -40,6 +40,10 @@ from views.logs_view import LogsView
 from views.network_view import NetworkView
 from views.system_view import SystemView
 from views.adb_tools_view import AdbToolsView
+from services.task_service import TaskService
+from views.media_view import MediaView
+from views.diagnostics_view import DiagnosticsView
+from views.workspace_view import PreferencesView, TaskView
 
 
 class AppContext:
@@ -59,6 +63,7 @@ class AppContext:
         self.network = NetworkService(self.adb)
         self.system = SystemService(self.adb)
         self.tools = AdbToolsService(self.adb)
+        self.tasks = TaskService()
 
 
 class _ConnectionSignals(QObject):
@@ -80,6 +85,10 @@ class MainWindow(QMainWindow):
         ("日志与诊断", LogsView),
         ("系统状态与救援", SystemView),
         ("ADB 工具箱", AdbToolsView),
+        ("影音库与共享", MediaView),
+        ("诊断与历史", DiagnosticsView),
+        ("任务中心", TaskView),
+        ("设置与更新", PreferencesView),
     ]
 
     def __init__(self, ctx: Optional[AppContext] = None):
@@ -97,7 +106,17 @@ class MainWindow(QMainWindow):
             palette.setColor(role, QColor(color))
         QApplication.setPalette(palette)
         self.setStyleSheet((Path(__file__).parents[1] / "resources/console.qss").read_text(encoding="utf-8"))
+        self._night = palette
+        self._base_style = self.styleSheet()
         self._build_ui()
+        self.settings_page = self._pages[-1]
+        self.settings_page.changed.connect(self._preferences)
+        self.ctx.tasks.completed.connect(self._notice)
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(self.toast.hide)
+        self._preferences()
+        QApplication.styleHints().colorSchemeChanged.connect(self._preferences)
         self._start_connection_timer()
 
     # ------------------------------------------------------------------ UI 构建
@@ -122,10 +141,10 @@ class MainWindow(QMainWindow):
         brand = QLabel("  QuestPanel")
         brand.setObjectName("brand")
         column.addWidget(brand)
-        caption = QLabel("    HORIZON   /   工作台")
+        caption = self.caption = QLabel("    HORIZON   /   工作台")
         caption.setObjectName("muted")
         column.addWidget(caption)
-        column.addSpacing(22)
+        column.addSpacing(10)
         for name, _cls in self.NAV_ITEMS:
             item = QListWidgetItem(f"{self.nav.count()+1:02}    {name}")
             self.nav.addItem(item)
@@ -161,6 +180,67 @@ class MainWindow(QMainWindow):
         self.nav.setCurrentRow(0)
         self._pages[0].shortcut.connect(self._open_shortcut)
 
+    def _preferences(self, *_):
+        """主题、导航与快捷方式的变化即时生效。"""
+        store = self.settings_page.store
+        light = store.value("theme") == "浅色" or (
+            store.value("theme") == "跟随系统" and QApplication.styleHints().colorScheme() == Qt.ColorScheme.Light)
+        palette = QPalette(self._night)
+        if light:
+            for role, color in [(QPalette.Window, "#edf3fb"), (QPalette.Base, "#ffffff"),
+                                (QPalette.WindowText, "#182a40"), (QPalette.Text, "#182a40"),
+                                (QPalette.Button, "#d9e6f5"), (QPalette.ButtonText, "#132339")]:
+                palette.setColor(role, QColor(color))
+        QApplication.setPalette(palette)
+        self.setStyleSheet(self._base_style + ("""
+            QMainWindow, QWidget#base, QScrollArea, QStackedWidget {background:#edf3fb;}
+            QGroupBox,QTableWidget,QListWidget,QPlainTextEdit,QTextEdit,QLineEdit,QComboBox,QSpinBox {
+                background:white;color:#182a40;border-color:#bccce0;}
+            QLabel,QGroupBox,QCheckBox,QRadioButton {color:#233e5d;}
+            QFrame#rail QLabel,QWidget#top QLabel,QFrame#PanelCard QLabel {color:#dbe8ff;}
+            QPushButton {color:#142e47;background:#dae9f8;border-color:#b4c9df;}
+            QPushButton:hover {background:#bceae3;}
+            QPushButton:disabled {color:#7c8899;background:#e0e7ed;}
+            QTabBar::tab {background:#d6e5f6;color:#254765;}
+            QTabBar::tab:selected {color:#125d54;}
+            """ if light else ""))
+        english = store.value("language","").startswith("English")
+        labels = ["Overview","Mirror","Network","Rendering","Performance","Apps & files",
+                  "Logs","Recovery","ADB tools","Media","Diagnostics","Tasks","Settings"]
+        for i, (name, _) in enumerate(self.NAV_ITEMS):
+            self.nav.item(i).setText(f"{i+1:02}   {labels[i] if english else name}")
+        self.device_btn.setText("Devices" if english else "选择设备")
+        self.jobs_btn.setText("Tasks" if english else "任务中心")
+        self.caption.setText("    HORIZON   /   DESKTOP" if english else "    HORIZON   /   工作台")
+        self._english = english
+        self.setWindowTitle("QuestPanel — Quest 3 Desktop" if english else "QuestPanel — Quest 3 配置面板")
+        row = getattr(self._pages[0], "action_row", None)
+        if row is not None:
+            # 使用原文作为布局键，切换语言不改变顺序和用户偏好。
+            names = {"安装 APK":"Install APK","投屏预览":"Preview","文件管理":"Files",
+                     "画质预设":"Profiles","无线连接":"Wireless"}
+            buttons = {}
+            for i in range(row.count()):
+                widget = row.itemAt(i).widget()
+                key = widget.property("shortcutName") or widget.text()
+                widget.setProperty("shortcutName", key)
+                widget.setText(names.get(key,key) if english else key)
+                buttons[key] = widget
+            order = store.value("order",list(buttons),list)
+            for name in order:
+                if name in buttons:
+                    btn = buttons[name]
+                    row.removeWidget(btn)
+                    row.addWidget(btn,1)
+                    btn.setVisible(name not in store.value("hidden",[],list))
+
+    @Slot(str, bool)
+    def _notice(self, name, ok):
+        if self.settings_page.notify.isChecked():
+            self.toast.setText(("完成  " if ok else "未完成  ") + name[:22])
+            self.toast.show()
+            self._notice_timer.start(5500)
+
     def _open_shortcut(self, target):
         # 通过页面类型定位，调整导航顺序时不需要重排快捷入口。
         page_type = {"mirror": MirrorView, "apps": AppsView, "install": AppsView,
@@ -188,10 +268,17 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.conn_label)
         lay.addWidget(self.conn_serial)
         lay.addStretch(1)
+        self.toast = QLabel()
+        self.toast.setTextFormat(Qt.PlainText)
+        self.toast.hide()
+        lay.addWidget(self.toast)
         self.adb_path_label.setMaximumWidth(240)
         lay.addWidget(self.adb_path_label)
         self._targets = []
         self.device_btn = QPushButton("选择设备")
+        self.jobs_btn = QPushButton("任务中心")
+        self.jobs_btn.clicked.connect(lambda: self.nav.setCurrentRow(len(self._pages)-2))
+        lay.addWidget(self.jobs_btn)
         self.device_btn.setEnabled(False)
         self.device_btn.clicked.connect(self._select_device)
         lay.addWidget(self.device_btn)
@@ -262,19 +349,22 @@ class MainWindow(QMainWindow):
             return
         info, targets = result
         self._targets = [dev for dev in targets if dev.state == "device"]
+        # 自检、未授权或离线 USB 状态下不发起额外连接。
+        if "--self-check" not in sys.argv and not any(d.state == "unauthorized" for d in targets):
+            self._pages[2].wireless.reconnect(self._targets)
         self.device_btn.setEnabled(bool(self._targets))
         interval = 3000 if info.state == "connected" else 6000
         if self._conn_timer.interval() != interval:
             self._conn_timer.setInterval(interval)
         if info.state == "connected":
             self.conn_dot.setStyleSheet("color: #39dfbc; font-size: 16px;")
-            self.conn_label.setText("已连接")
+            self.conn_label.setText("Connected" if self._english else "已连接")
             self.conn_serial.setText(f"{info.serial} · {info.transport}")
             self.adb_path_label.setText(f"adb: {os.path.basename(info.adb_path)}")
             self.adb_path_label.setToolTip(info.adb_path)
         else:
             self.conn_dot.setStyleSheet("color: #fc997c; font-size: 16px;")
-            self.conn_label.setText("未连接")
+            self.conn_label.setText("Offline" if self._english else "未连接")
             self.conn_serial.setText(info.error_hint)
             self.adb_path_label.setText("")
 

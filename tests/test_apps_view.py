@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "questpanel"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtWidgets import QApplication, QMessageBox, QFileDialog, QPushButton
-    from PySide6.QtCore import QMimeData, QUrl, Qt
+    from PySide6.QtCore import QMimeData, QUrl, Qt, QEvent
     from views.apps_view import AppsView
 except ModuleNotFoundError as exc:
     if exc.name != "PySide6":
@@ -34,7 +34,13 @@ class AppsViewTests(unittest.TestCase):
         with patch.object(AppsView, "_refresh_apps"):
             self.view = AppsView(ctx)
         self.view._pool = Mock()
-        self.addCleanup(self.view.close)
+        self.addCleanup(self.dispose)
+
+    def dispose(self):
+        # 离屏测试没有 app.exec()，需在回收 Python 对象前处理 Qt 延迟销毁。
+        self.view.close()
+        self.view.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def test_drop(self):
         """混合格式拒绝，取消不安装，确认后仅提交一次。"""

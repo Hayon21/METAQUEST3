@@ -72,23 +72,20 @@ class _AdbCmdTask(QRunnable):
         ("restart", "重启设备", lambda s: ("已发送重启指令 ✅" if s.restart_device() else "重启失败"),
          True),
         ("restart_ui", "重启系统 UI", lambda s: (
-            "已重启系统 UI（vrshell 自动拉起）✅" if s.restart_system_ui() else "重启失败"),
+            "已请求停止 VR Shell，请在头显确认是否恢复" if s.restart_system_ui() else "请求失败"),
          True),
-        ("wifi_on", "启用无线 ADB", lambda s: (
-            f"无线 ADB 已启用: {s.enable_wireless_adb()[1]}" if s.enable_wireless_adb()[0]
-            else s.enable_wireless_adb()[1]), False),
+        # 每次只执行一次，避免调试通道反复断开。
+        ("wifi_on", "启用无线 ADB", lambda s: s.enable_wireless_adb()[1], True),
         ("wifi_off", "断开无线 ADB", lambda s: (
-            "已断开无线 ADB ✅" if s.disconnect_wireless() else "断开失败"), False),
+            "已断开无线 ADB ✅" if s.disconnect_wireless() else "请在网络页选择要断开的地址"), True),
         ("clear_log", "清除 logcat", lambda s: (
-            "已清空 logcat ✅" if s.clear_logcat() else "清除失败"), False),
+            "已清空 logcat ✅" if s.clear_logcat() else "清除失败"), True),
         ("reset_batt", "重置电池统计", lambda s: (
             "已重置电池统计 ✅" if s.reset_battery_stats() else "重置失败"), True),
         ("mem", "查看内存", lambda s: _fmt_mem(s.get_memory_info()), False),
         ("disp", "查看显示", lambda s: _fmt_disp(s.get_display_info()), False),
         ("net", "查看网络", lambda s: _fmt_net(s.get_network_info()), False),
-        ("adb_restart", "重启 adb 服务", lambda s: (
-            f"{s.restart_adb_server()[1]}" if s.restart_adb_server()[0]
-            else s.restart_adb_server()[1]), False),
+        ("adb_restart", "重启 adb 服务", lambda s: s.restart_adb_server()[1], True),
     ]
 
     def __init__(self, service: AdbToolsService, sig: _AdbCmdSignals, action: str):

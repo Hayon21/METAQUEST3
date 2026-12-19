@@ -87,12 +87,15 @@ class PingResult:
     loss_pct: float = 100.0    # 丢包率
     samples: List[float] = field(default_factory=list)
     ok: bool = False
+    jitter_ms: float = -1.0
 
     @property
     def summary(self) -> str:
         if not self.ok:
             return f"{self.target}: 无法连通（丢包 {self.loss_pct:.0f}%）"
-        return f"{self.target}: {self.avg_ms:.0f} ms · 丢包 {self.loss_pct:.0f}%"
+        variation = f" · 抖动 {self.jitter_ms:.1f} ms" if self.jitter_ms >= 0 else ""
+        latency = f"{self.avg_ms:.1f} ms" if self.avg_ms >= 0 else "延迟未知"
+        return f"{self.target}  {latency}{variation} · 丢包 {self.loss_pct:.0f}%"
 
 
 @dataclass
@@ -311,6 +314,9 @@ class NetworkService:
         目标可为域名（ntp.aliyun.com / 网关 IP 等）。用 shell ping -c。
         """
         result = PingResult(target=target)
+        # 只允许主机名、IP 字符和受限的采样次数。
+        if not re.fullmatch(r"[a-zA-Z0-9:][a-zA-Z0-9.:-]{0,252}", target) or not 1 <= count <= 50:
+            return result
         try:
             out = self.adb.shell(
                 f"ping -c {count} -W 2 {target}", timeout=timeout)
@@ -326,7 +332,13 @@ class NetworkService:
         m_rtt = re.search(r"=\s*([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+)\s*ms", out)
         if m_rtt:
             result.avg_ms = float(m_rtt.group(2))
-            result.samples = [float(x) for x in m_rtt.groups()[:3]]
+        # 以相邻回包往返时延差的绝对值均值估算抖动，单次回包无法估算。
+        result.samples = [float(x) for x in re.findall(r"time=([0-9.]+)\s*ms", out)]
+        if len(result.samples) > 1:
+            gaps = [abs(a-b) for a,b in zip(result.samples, result.samples[1:])]
+            result.jitter_ms = sum(gaps) / len(gaps)
+        if not m_rtt and result.samples:
+            result.avg_ms = sum(result.samples) / len(result.samples)
         if result.loss_pct < 100.0:
             result.ok = True
         return result

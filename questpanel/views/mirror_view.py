@@ -57,6 +57,22 @@ class MirrorView(QWidget):
             row.addWidget(item)
         row.addStretch()
         layout.addLayout(row)
+
+        # 高清录制由独立窗口负责，关闭投屏窗口让封装器写完文件尾。
+        quality = QHBoxLayout()
+        self.fps = QComboBox()
+        self.fps.addItems(["30 fps", "60 fps", "90 fps"])
+        self.bitrate = QComboBox()
+        self.bitrate.addItems(["8 Mbps", "16 Mbps", "32 Mbps", "48 Mbps"])
+        self.bitrate.setCurrentIndex(1)
+        record = QPushButton("高清投屏并录制")
+        record.clicked.connect(lambda: self._launch(True))
+        self.full = QCheckBox("全屏")
+        self.floating = QCheckBox("置顶")
+        for item in [self.fps, self.bitrate, self.full, self.floating, record, QLabel("关闭独立窗口以保存")]:
+            quality.addWidget(item)
+        quality.addStretch()
+        layout.addLayout(quality)
         self.canvas = QLabel("等待预览   /   画面仅在本机显示")
         self.canvas.setMinimumSize(360, 210)
         self.canvas.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
@@ -71,7 +87,7 @@ class MirrorView(QWidget):
         hd = QPushButton("独立投屏  ·  scrcpy")
         hd.clicked.connect(self._launch)
         self.resolution = QComboBox()
-        self.resolution.addItems(["1280 px", "1920 px", "2560 px"])
+        self.resolution.addItems(["1280 px", "1920 px", "2560 px", "3840 px"])
         self.resolution.setCurrentIndex(1)
         self.sound = QCheckBox("转发声音")
         setup = QPushButton("选择 scrcpy.exe")
@@ -122,6 +138,13 @@ class MirrorView(QWidget):
         err = bytes(self.preview.readAllStandardError()).decode("utf8", "replace")
         if not self.timer.isActive():
             return
+        if not code and not data and not err:
+            # 头显休眠时 screencap 常返回空数据，保留定时器以便唤醒后恢复。
+            self.frame = QPixmap()
+            self.save.setEnabled(False)
+            self.canvas.setText("等待头显画面")
+            self.status.setText("设备返回空画面，请唤醒并佩戴头显。预览将自动重试。")
+            return
         if code or not self.frame.loadFromData(data, "PNG"):
             self.shutdown()
             self.status.setText(err.strip()[:250] or "未获得有效画面，请确认已连接、授权并唤醒头显。")
@@ -157,16 +180,43 @@ class MirrorView(QWidget):
             self.settings.setValue("executable", path)
             self.status.setText("已选择 " + path)
 
-    def _launch(self):
-        path = self.settings.value("executable", "") or shutil.which("scrcpy.exe")
+    def _launch(self, record=False):
+        # 优先使用用户选择的程序，再查找项目自带的官方 Windows 发行版。
+        root = Path(__file__).resolve().parents[2] / "runtime" / "scrcpy"
+        bundled = next(root.glob("scrcpy-win64-*/scrcpy.exe"), None)
+        path = self.settings.value("executable", "") or (str(bundled) if bundled else shutil.which("scrcpy.exe"))
         if not path or not Path(path).is_file():
             self.status.setText("高清投屏需要 scrcpy 2.0 或更新版。下载并解压 Windows 版后，选择 scrcpy.exe。")
             return
         args = ["--no-control", "--max-size", self.resolution.currentText().split()[0]]
+        if self.full.isChecked():
+            args.append("--fullscreen")
+        if self.floating.isChecked():
+            args.append("--always-on-top")
+        if self.crop.currentIndex():
+            # 使用当前会话实际返回的双眼画面尺寸，未采到图像时不猜分辨率。
+            if self.frame.isNull():
+                self.status.setText("请先开启预览，获取双眼画面尺寸后再裁切投屏。")
+                return
+            width = self.frame.width() // 2
+            offset = (self.crop.currentIndex() - 1) * width
+            args.append(f"--crop={width}:{self.frame.height()}:{offset}:0")
         if self.adb.serial:
             args.extend(["--serial", self.adb.serial])
-        if not self.sound:
+        args.extend(["--max-fps", self.fps.currentText().split()[0],
+                     "--video-bit-rate", self.bitrate.currentText().split()[0] + "M"])
+        if not self.sound.isChecked():
             args.append("--no-audio")
+        if record:
+            target, _ = QFileDialog.getSaveFileName(
+                self, "保存高清录制", f"quest-{datetime.now():%Y%m%d-%H%M%S}.mp4",
+                "MP4 (*.mp4);;Matroska (*.mkv)")
+            if not target:
+                return
+            if Path(target).suffix.lower() not in (".mp4", ".mkv") or Path(target).exists():
+                self.status.setText("请使用尚不存在的 MP4 或 MKV 文件名，避免覆盖已有录制。")
+                return
+            args.append("--record=" + target)
         # 复用当前 ADB，独立窗口关闭时由 scrcpy 自行释放设备端资源。
         proc = QProcess()
         env = QProcessEnvironment.systemEnvironment()
@@ -184,6 +234,8 @@ class MirrorView(QWidget):
         if started:
             self.shutdown()
         self.status.setText("已启动独立进程，请在投屏窗口检查连接。" if started else proc.errorString())
+        if record and started:
+            self.status.setText("已请求录制，关闭投屏窗口后请核对文件 " + target)
 
     def on_shown(self):
         # 仅在用户主动开始时读取画面。

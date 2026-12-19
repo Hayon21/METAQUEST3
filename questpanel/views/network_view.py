@@ -154,6 +154,10 @@ class NetworkView(QWidget):
         lay.addWidget(title)
 
         self.tabs = QTabWidget()
+        # 无线连接与自动重连共用一套地址历史。
+        from views.wireless_view import WirelessView
+        self.wireless = WirelessView(self.ctx)
+        self.tabs.addTab(self.wireless, "无线连接")
         self.tabs.addTab(self._build_adapter_tab(), "网络环境适配")
         self.tabs.addTab(self._build_diagnose_tab(), "网络质量诊断")
         self.tabs.addTab(self._build_devmode_tab(), "开发者模式")

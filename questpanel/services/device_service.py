@@ -132,7 +132,20 @@ class DeviceService:
         snap.resolution = size[1] if size else ""
         snap.density = int(dpi[1]) if dpi else 0
         snap.timestamp = time.time()
+        self._record(snap.serial, "设备", {"电量 (%)": snap.battery_level if snap.battery_level >= 0 else None,
+            "温度 (°C)": snap.temperature if snap.temperature >= 0 else None,
+            "可用存储 (GiB)": round(snap.storage_free_gb, 2) if snap.storage_total else None,
+            "内存 (%)": round(snap.memory_usage_ratio * 100, 1) if snap.memory_total else None})
         return snap
+
+    def _record(self, serial, kind, values):
+        """历史数据库损坏或不可写时，实时采样仍然可用。"""
+        import sqlite3
+        from services.diagnostics_service import DiagnosticsService
+        try:
+            DiagnosticsService(self).save(serial, kind, values)
+        except (OSError, sqlite3.Error):
+            pass
 
     @staticmethod
     def _temperature(data: Dict[str, str]) -> float:
@@ -207,6 +220,10 @@ class DeviceService:
         """CPU 差分、GPU、温度和刷新率共用一次 ADB 连接。"""
         data = self._read_sections({
             "cpu1": "head -n 1 /proc/stat",
+            "serial": "getprop ro.serialno",
+            "clocks": "for f in /sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq; do cat \"$f\" || echo -; done",
+            "gpuclock": "cat /sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
+            "power": "cat /sys/class/power_supply/battery/current_now /sys/class/power_supply/battery/voltage_now",
             "gpu": "cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
             "thermal": "dumpsys thermalservice",
             "zone": "cat /sys/class/thermal/thermal_zone0/temp",
@@ -214,7 +231,30 @@ class DeviceService:
             "rate": "getprop debug.oculus.refreshRate",
             "cpu2": "sleep 0.3; head -n 1 /proc/stat",
         })
-        return (self._gpu_ratio(data.get("gpu", "")),
+        result = (self._gpu_ratio(data.get("gpu", "")),
                 self._cpu_ratio(data.get("cpu1", ""), data.get("cpu2", "")),
                 self.thermal_status(self._temperature(data)),
                 self._refresh_rate(data.get("display", ""), data.get("rate", "")))
+        gpu, cpu, thermal, rate = result
+        # 仅当电压、电流同时可读且量级合理时换算瞬时电池侧功率。
+        watts = None
+        try:
+            current, voltage = map(int, data.get("power", "").split())
+            if 2000000 <= voltage <= 10000000 and abs(current) <= 20000000:
+                watts = round(abs(current * voltage) / 1e12, 3)
+        except ValueError:
+            pass
+        # 内核 CPU 频率以 kHz 返回，KGSL devfreq 频率以 Hz 返回。
+        clocks = [str(round(int(x)/1000)) if x.isdigit() and 10000 <= int(x) <= 10000000 else "—"
+                  for x in data.get("clocks", "").split()]
+        cpu_mhz = " / ".join(clocks) if any(v != "—" for v in clocks) else "—"
+        raw = data.get("gpuclock", "")
+        gpu_mhz = round(int(raw)/1000000) if raw.isdigit() and 1000000 <= int(raw) <= 5000000000 else None
+        self.live_details = (cpu_mhz, gpu_mhz, watts)
+        self._record(data.get("serial", ""), "性能", {
+            "CPU 各核 (MHz)": cpu_mhz, "GPU (MHz)": gpu_mhz,
+            "CPU (%)": round(cpu * 100, 1) if cpu is not None else None,
+            "GPU (%)": round(gpu * 100, 1) if gpu is not None else None,
+            "电池瞬时功率绝对值 (W)": watts, "参考刷新率 (Hz)": rate or None,
+            "温度 (°C)": thermal.current_c if thermal.current_c >= 0 else None})
+        return result

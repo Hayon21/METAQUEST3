@@ -11,6 +11,9 @@
 from __future__ import annotations
 
 import os
+from threading import Event
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QComboBox
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -34,6 +37,8 @@ class _AppSignals(QObject):
     op_result = Signal(str, bool)     # (消息, 是否成功)
     push_result = Signal(str, bool)   # 推送独立结束信号，避免其他任务收起进度条
     install_result = Signal(str, bool)  # 安装结束后刷新包列表
+    conflict = Signal(object)
+    detail = Signal(str, str)
     push_progress = Signal(int, str)  # (进度百分比, 文件名) 文件推送实时进度
     push_rate = Signal(float, str)    # (速率MB/s, 文件名) 推送完成后的实际速率
     dir_listed = Signal(object, str)  # (目录条目列表, 当前设备路径) 设备目录浏览
@@ -212,6 +217,75 @@ class _OpTask(QRunnable):
             pass  # 窗口已关闭，信号源被回收
 
 
+class PackageJob(QRunnable):
+    """按清单顺序安装，失败项留给任务中心重试。"""
+
+    def __init__(self, view, paths, backup=None, include_files=False):
+        super().__init__()
+        self._args = (view.ctx.apps, paths)
+        self.backup = backup
+        self.include_files = include_files
+        self.signals = view._signals
+        self.cancel = Event()
+        self.pending = paths.copy()
+        self.tasks = getattr(view.ctx, "tasks", None)
+        if self.tasks:
+            self.key = self.tasks.begin("备份 APK" if backup else "安装应用", self.cancel.set,
+                lambda: view._backup(backup, paths[0], include_files) if backup else view._confirm_install(self.pending.copy()))
+
+    def confirm(self, detail):
+        """后台等待主线程确认，超时和取消均拒绝。"""
+        request = [detail, Event(), False]
+        self.signals.conflict.emit(request)
+        for _ in range(600):
+            if self.cancel.is_set():
+                return False
+            if request[1].wait(0.2):
+                return request[2]
+        return False
+
+    def run(self):
+        service, paths = self._args
+        lines = []
+        for i, path in enumerate(paths):
+            if self.cancel.is_set():
+                lines.append("已取消后续操作")
+                break
+            if self.tasks:
+                self.tasks.update(self.key, 100 * i / len(paths), os.path.basename(path))
+            try:
+                if self.backup:
+                    output = service.backup_apks(path, self.backup, self.cancel.is_set, self.include_files)
+                else:
+                    output = service.install_bundle(path, self.confirm, self.cancel.is_set)
+                self.pending.remove(path)
+                lines.append("完成 " + output)
+            except Exception as exc:
+                lines.append(f"{os.path.basename(path)}：{exc}")
+        ok = not self.pending
+        msg = "\n".join(lines)
+        if self.tasks:
+            self.tasks.finish(self.key, ok, msg)
+        if self.backup:
+            self.signals.op_result.emit(msg, ok)
+        else:
+            self.signals.install_result.emit(f"安装完成 {len(paths)-len(self.pending)}/{len(paths)}\n{msg}", ok)
+
+
+class PackageDetail(QRunnable):
+    """仅查询选中的应用，避免逐个扫描全机。"""
+    def __init__(self, view, package):
+        super().__init__()
+        self.service, self.signals, self.package = view.ctx.apps, view._signals, package
+
+    def run(self):
+        try:
+            text = self.service.package_detail(self.package)
+        except Exception as exc:
+            text = str(exc)
+        self.signals.detail.emit(self.package, text)
+
+
 class AppsView(QWidget):
     """应用与文件管理页面。"""
 
@@ -224,6 +298,10 @@ class AppsView(QWidget):
         self._signals.op_result.connect(self._on_op_result)
         self._signals.push_result.connect(self._on_push_result)
         self._signals.install_result.connect(self._on_install_result)
+        self._signals.conflict.connect(self._conflict)
+        self._signals.detail.connect(self._detail)
+        self.settings = QSettings("QuestPanel", "Applications")
+        self.favorites = set(self.settings.value("favorites", [], type=list))
         self._signals.push_progress.connect(self._on_push_progress)
         self._signals.push_rate.connect(self._on_push_rate)
         self._signals.dir_listed.connect(self._on_dir_listed)
@@ -267,8 +345,25 @@ class AppsView(QWidget):
         toolbar.addWidget(self.refresh_btn)
         toolbar.addWidget(self.export_btn)
         lv.addLayout(toolbar)
+        # 收藏保存在当前用户的本机配置。
+        tools = QHBoxLayout()
+        self.app_kind = QComboBox()
+        self.app_kind.addItems(["全部应用", "第三方", "系统应用", "我的收藏"])
+        self.app_kind.currentIndexChanged.connect(self._filter_apps)
+        tools.addWidget(self.app_kind, 1)
+        for caption, action in (("☆ 收藏", self._favorite), ("备份", lambda: self._backup()),
+                                ("封面", self._cover)):
+            btn = QPushButton(caption)
+            btn.clicked.connect(action)
+            tools.addWidget(btn)
+        lv.addLayout(tools)
 
         self.app_list = QListWidget()
+        from PySide6.QtCore import QSize
+        self.app_list.setIconSize(QSize(68, 46))
+        self.app_list.setStyleSheet("QListWidget::item {padding:7px;border-radius:6px;}")
+        self.app_list.setSpacing(3)
+        self.app_list.setUniformItemSizes(True)
         self.app_list.currentRowChanged.connect(self._on_app_selected)
         lv.addWidget(self.app_list)
 
@@ -358,7 +453,7 @@ class AppsView(QWidget):
         rv.addWidget(self.push_label)
 
         # ---- APK 安装区
-        apk_head = QLabel("拖入一个或多个 APK，确认后安装")
+        apk_head = QLabel("拖入 APK 或 ZIP（单 APK + OBB），确认后安装")
         apk_head.setWordWrap(True)
         rv.addWidget(apk_head)
         apk_row = QHBoxLayout()
@@ -407,14 +502,25 @@ class AppsView(QWidget):
         self.app_list.clear()
         self._visible_apps.clear()
         for app in self._apps:
+            kind = self.app_kind.currentIndex()
+            if ((kind == 1 and app.is_system) or (kind == 2 and not app.is_system)
+                    or (kind == 3 and app.package not in self.favorites)):
+                continue
             if kw and kw not in app.package.lower() and kw not in app.label.lower() \
                    and kw not in app.description.lower():
                 continue
             suffix = "  [系统]" if app.is_system else ""
             self._visible_apps.append(app)
             desc = app.description or "用途未收录"
-            self.app_list.addItem(f"{app.display_name}{suffix}  ·  {desc}")
+            star = "★ " if app.package in self.favorites else ""
+            code = f"  ·  构建 {app.version}" if app.version else ""
+            self.app_list.addItem(f"{star}{app.display_name}{suffix}\n{desc}{code}")
             self.app_list.item(self.app_list.count() - 1).setToolTip(app.package)
+            # 自选游戏封面只保存本机路径，不向第三方查询安装清单。
+            cover = self.settings.value("covers/" + app.package, "")
+            if cover and os.path.isfile(cover):
+                from PySide6.QtGui import QIcon
+                self.app_list.item(self.app_list.count() - 1).setIcon(QIcon(cover))
         self.export_btn.setEnabled(bool(self._visible_apps))
 
     def _export_apps(self) -> None:
@@ -436,8 +542,58 @@ class AppsView(QWidget):
         """选中应用时在状态栏展示完整用途描述。"""
         if 0 <= row < len(self._visible_apps):
             app = self._visible_apps[row]
+            self._pool.start(PackageDetail(self, app.package))
             self.status_label.setText(
                 f"已选中: {app.package}\n用途: {app.description or '（未收录）'}")
+
+    @Slot(str, str)
+    def _detail(self, package, text):
+        """避免迟到的详情覆盖其他应用。"""
+        if package == self._selected_pkg():
+            self.status_label.setText(text)
+
+    def _favorite(self):
+        """切换收藏并立即同步筛选。"""
+        package = self._selected_pkg()
+        if package:
+            self.favorites.symmetric_difference_update([package])
+            self.settings.setValue("favorites", sorted(self.favorites))
+            self._filter_apps()
+
+    def _cover(self):
+        """为当前应用指定本机封面。"""
+        pkg = self._selected_pkg()
+        if not pkg:
+            self.status_label.setText("请先选择应用")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择封面", "", "封面 (*.jpg *.jpeg *.png *.webp)")
+        if path:
+            self.settings.setValue("covers/" + pkg, path)
+            self._filter_apps()
+
+    def _backup(self, folder=None, package=None, include_files=None):
+        """可选备份设备允许读取的应用共享目录。"""
+        package = package or self._selected_pkg()
+        if not package:
+            self.status_label.setText("请先选择应用")
+            return
+        if include_files is None:
+            answer = QMessageBox.question(self, "备份范围",
+                "同时复制可读取的 Android/obb 和 Android/data 目录？可能包含个人存档，占用较大空间。选择否仅复制 APK 和分包。",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.No)
+            if answer == QMessageBox.Cancel:
+                return
+            include_files = answer == QMessageBox.Yes
+        folder = folder or QFileDialog.getExistingDirectory(self, "选择本地备份目录")
+        if folder:
+            self._pool.start(PackageJob(self, [package], folder, include_files))
+
+    @Slot(object)
+    def _conflict(self, request):
+        """冲突时默认跳过，只有明确确认才能覆盖。"""
+        request[2] = QMessageBox.question(self, "确认覆盖", "以下项目已存在，是否覆盖？\n" + request[0],
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+        request[1].set()
 
     def _selected_pkg(self) -> Optional[str]:
         """获取当前选中应用的包名。"""
@@ -488,6 +644,9 @@ class AppsView(QWidget):
             return
         # 进度条只对应一个推送任务。
         self.push_btn.setEnabled(False)
+        # 与影音和安装共用任务入口，后台回调仍通过 Qt 信号到达此页。
+        if hasattr(self.ctx, "tasks"):
+            self._push_job = self.ctx.tasks.begin("文件推送 · " + os.path.basename(local))
         # 推送前先显示文件大小并亮起进度条
         if op in ("push", "push_any") and os.path.isfile(local):
             try:
@@ -526,7 +685,7 @@ class AppsView(QWidget):
 
     def _install_apk(self) -> None:
         """多选和拖放使用相同的确认步骤。"""
-        paths, _ = QFileDialog.getOpenFileNames(self, "选择 APK", "", "APK 文件 (*.apk)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择安装包", "", "安装包 (*.apk *.zip)")
         if paths:
             self._confirm_install(paths)
 
@@ -545,7 +704,7 @@ class AppsView(QWidget):
         """仅允许本地 APK，混入其他格式时整批拒绝。"""
         urls = event.mimeData().urls()
         if (not self.install_btn.isEnabled() or not urls or
-                not all(u.isLocalFile() and u.toLocalFile().lower().endswith(".apk")
+                not all(u.isLocalFile() and u.toLocalFile().lower().endswith((".apk", ".zip"))
                         for u in urls)):
             return []
         return list(dict.fromkeys(u.toLocalFile() for u in urls))
@@ -570,7 +729,9 @@ class AppsView(QWidget):
 
     def _confirm_install(self, paths: List[str]) -> None:
         """确认具体文件清单，默认取消，防止重复提交。"""
-        if not paths or not all(os.path.isfile(p) and p.lower().endswith(".apk") for p in paths):
+        if not self.install_btn.isEnabled():
+            return
+        if not paths or not all(os.path.isfile(p) and p.lower().endswith((".apk", ".zip")) for p in paths):
             self.status_label.setText("未找到有效的 APK 文件，请重新选择")
             return
         dialog = QMessageBox(self)
@@ -587,7 +748,8 @@ class AppsView(QWidget):
         self.install_btn.setEnabled(False)
         self.install_dir_btn.setEnabled(False)
         self.status_label.setText(f"正在安装 {len(paths)} 个 APK…")
-        self._pool.start(_OpTask(self._signals, "install", (self.ctx.apps, paths)))
+        self.install_job = PackageJob(self, paths)
+        self._pool.start(self.install_job)
 
     @Slot(str, bool)
     def _on_install_result(self, msg: str, ok: bool) -> None:
@@ -811,6 +973,8 @@ class AppsView(QWidget):
         （adb 管道模式不输出 [xx%]，进度由后台轮询设备端文件大小估算。）
         """
         self.push_bar.setValue(pct)
+        if getattr(self, "_push_job", None):
+            self.ctx.tasks.update(self._push_job, pct, name)
         if pct == 0:
             size = self._push_size_bytes
             if size >= 2**30:
@@ -839,6 +1003,9 @@ class AppsView(QWidget):
     def _on_push_result(self, msg: str, ok: bool) -> None:
         """推送结束后恢复按钮，切到其他页面时也要清空进度。"""
         self.push_btn.setEnabled(True)
+        if getattr(self, "_push_job", None):
+            self.ctx.tasks.finish(self._push_job, ok, msg)
+            self._push_job = None
         self.push_bar.setVisible(False)
         self.push_label.setVisible(False)
         self.push_label.setText("")
@@ -852,4 +1019,5 @@ class AppsView(QWidget):
         self._load_device_dir("/storage/emulated/0")
 
     def shutdown(self) -> None:
-        pass
+        if hasattr(self, "install_job"):
+            self.install_job.cancel.set()

@@ -151,6 +151,9 @@ class PerformanceView(QWidget):
         temp_card = PanelCard("温度监测")
         self.thermal_label = QLabel("正在读取温度…")
         temp_card.body.addWidget(self.thermal_label)
+        self.details = QLabel("等待读取频率与功耗")
+        self.details.setWordWrap(True)
+        temp_card.body.addWidget(self.details)
         lay.addWidget(temp_card)
 
         safe_card = PanelCard("性能预设")
@@ -233,7 +236,12 @@ class PerformanceView(QWidget):
         if not self._timer.isActive():
             return
         if result is None:
+            self.details.setText("暂无频率与功耗数据")
             result = (None, None, self.ctx.device.thermal_status(-1), 0)
+        else:
+            # 设备固件可能隐藏部分 sysfs 节点，避免把缺失数据误报为零。
+            clocks, graphics, watts = getattr(self.ctx.device, "live_details", ("—", None, None))
+            self.details.setText(f"CPU 各核  {clocks} MHz    ·    GPU  {graphics or '—'} MHz    ·    电池侧功率  {watts if watts is not None else '—'} W")
         gpu, cpu, thermal, hz = result
         loads = [None if ratio is None else round(100 * ratio, 2) for ratio in (cpu, gpu)]
         for label, name, value in zip(self.load_labels, ("CPU", "GPU"), loads):

@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "questpanel"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtGui import QPixmap, QColor, QPainter
+    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
     from views.main_window import MainWindow
     from views.mirror_view import MirrorView
@@ -40,6 +41,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(view.timer.isActive())
         self.assertTrue(view.frame.isNull())
         self.assertFalse(view.save.isEnabled())
+        view.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
 
     def test_shortcut(self):
         # 不启动实际轮询，验证仪表盘到投屏页的信号连接。
@@ -49,3 +52,6 @@ class WorkspaceTests(unittest.TestCase):
             win._pages[0].shortcut.emit("mirror")
             self.assertIsInstance(win.stack.currentWidget().widget(), MirrorView)
             win.close()
+            # 先释放视图和全局外观信号连接，再退出测试进程。
+            win.deleteLater()
+            self.app.sendPostedEvents(None, QEvent.DeferredDelete)

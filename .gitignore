@@ -17,3 +17,6 @@ screenshots/
 *.obb
 questpanel/_tmp_test_boot.py
 *.bundle
+build/
+dist/
+*.spec

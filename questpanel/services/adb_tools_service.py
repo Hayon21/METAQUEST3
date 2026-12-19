@@ -69,22 +69,37 @@ class AdbToolsService:
         if not ip:
             return False, "无法读取头显 Wi-Fi IP，请确认已连接网络"
         try:
-            self.adb.run(["tcpip", str(port)], timeout=15)
+            result = self.adb.run(["tcpip", str(port)], timeout=15)
+            if not result.ok:
+                return False, result.stderr or "切换无线调试失败"
         except AdbError as exc:
             return False, f"tcpip 失败: {exc}"
         addr = f"{ip}:{port}"
         try:
-            result = self.adb.run(["connect", addr], timeout=20)
-            ok = "connected" in (result.stdout + result.stderr).lower()
+            # TCP 服务重启存在延迟，按实际在线状态确认。
+            import time
+            ok = False
+            for delay in (0.5, 1, 2):
+                time.sleep(delay)
+                result = self.adb.run(["connect", addr], timeout=10)
+                ok = result.ok and any(d.serial == addr and d.state == "device"
+                                       for d in self.adb.list_devices())
+                if ok:
+                    break
         except AdbError as exc:
             return False, f"connect 失败: {exc}"
-        return ok, addr
+        return ok, addr if ok else f"无线连接未就绪，请检查 {addr}"
 
     def disconnect_wireless(self) -> bool:
         """断开无线 ADB 连接。"""
         try:
-            self.adb.run(["disconnect"], timeout=15)
-            return True
+            # 仅断开明确选定的无线设备，避免影响其他调试窗口。
+            targets = [d.serial for d in self.adb.list_devices()
+                       if (":" in d.serial or "_adb-tls-connect" in d.serial)
+                       and (not self.adb.serial or self.adb.serial == d.serial)]
+            if len(targets) != 1:
+                return False
+            return self.adb.run(["disconnect", targets[0]], timeout=15).ok
         except AdbError:
             return False
 
